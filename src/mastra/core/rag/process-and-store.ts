@@ -1,105 +1,102 @@
-// process-and-store.ts
-
 import path from "path";
 import crypto from "crypto";
 import { MDocument } from "@mastra/rag";
 import { embedMany } from "ai";
+
 import { vectorStore, INDEX_NAME } from "./vector-store";
-import { extractText } from "./ingest";
+import { extractText } from "./ingest-files";
 import { getEmbeddingModel } from "../llm/provider";
 
 type ProcessInput = {
   filePath: string;
   category: string;
+  type?: string | null;
   docId: string;
-  reindex?: boolean; // optional flag
+  reindex?: boolean;
 };
 
-export async function processAndStore({
-  filePath,
-  category,
-  docId,
-  reindex = true,
-}: ProcessInput) {
-  // 1. Extract text
+/**
+ * Main service function to handle document processing and vector storage.
+ */
+export async function processAndStore(input: ProcessInput) {
+  const { filePath, category, type = null, docId, reindex = true } = input;
+
+  // 1. Prepare Content
   const text = await extractText(filePath);
+  if (!text?.trim()) throw new Error("Empty document: nothing to index");
 
-  if (!text || text.trim().length === 0) {
-    throw new Error("Empty document: nothing to index");
-  }
+  // 2. Prepare Metadata
+  const metadataBase = {
+    filename: path.basename(filePath),
+    createdAt: new Date().toISOString(),
+    hash: crypto.createHash("sha256").update(text).digest("hex"),
+    docId,
+    category,
+    type,
+    filePath,
+    source: "upload",
+    version: "v1",
+  };
 
-  // 2. Generate file metadata
-  const filename = path.basename(filePath);
-  const createdAt = new Date().toISOString();
-
-  // 🔐 Optional: hash for deduplication
-  const fileHash = crypto
-    .createHash("sha256")
-    .update(text)
-    .digest("hex");
-
-  // 3. Optional re-index (delete old vectors)
+  // 3. Handle Clean-up (Reindexing)
   if (reindex) {
-    await vectorStore.deleteVectors({
-      indexName: INDEX_NAME,
-      filter: { docId },
-    });
+    await safeDelete(docId);
   }
 
-  // 4. Create document
-  const doc = MDocument.fromText(text);
+  // 4. Transform to Chunks
+  const chunks = await generateChunks(text);
 
-  // 5. Chunking (best practice)
-  const chunks = await doc.chunk({
-    strategy: "recursive",
-    maxSize: 512,
-    overlap: 50,
-  });
-
-  if (!chunks.length) {
-    throw new Error("Chunking failed: no chunks generated");
-  }
-
-  // 6. Embedding (batched for performance)
+  // 5. Generate Embeddings
   const { embeddings } = await embedMany({
     model: getEmbeddingModel(),
     values: chunks.map((c) => c.text),
   });
 
-  // 7. Store in vector DB with rich metadata
+  // 6. Final Persistence
   await vectorStore.upsert({
     indexName: INDEX_NAME,
     vectors: embeddings,
     metadata: chunks.map((chunk, i) => ({
-      // 🔹 core content
+      ...metadataBase,
       text: chunk.text,
       chunkIndex: i,
-
-      // 🔹 document identity
-      docId,
-      filename,
-      filePath,
-
-      // 🔹 organization
-      category,
-
-      // 🔹 tracking
-      createdAt,
-      hash: fileHash,
       chunkId: chunk.id_,
-
-      // 🔹 optional future filters
-      source: "upload",
-      version: "v1",
     })),
   });
 
   return {
     success: true,
     docId,
-    filename,
-    category,
+    filename: metadataBase.filename,
     totalChunks: chunks.length,
     message: "Document indexed successfully",
   };
+}
+
+/** 
+ * Helpers to keep the main function readable 
+ */
+
+async function safeDelete(docId: string) {
+  try {
+    await vectorStore.deleteVectors({
+      indexName: INDEX_NAME,
+      filter: { docId },
+    });
+  } catch (error: any) {
+    if (!error.message?.includes("does not exist")) throw error;
+    console.log(`[RAG] Skipping delete: Collection ${INDEX_NAME} not yet initialized.`);
+  }
+}
+
+async function generateChunks(text: string) {
+  const doc = MDocument.fromText(text);
+  const chunks = await doc.chunk({
+    strategy: "recursive",
+    maxSize: 512,
+    overlap: 50,
+  });
+
+  if (!chunks.length) throw new Error("Chunking failed: no content generated");
+  return chunks;
 }

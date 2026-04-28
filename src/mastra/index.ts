@@ -8,30 +8,20 @@ import { MemoryPG, WorkflowsPG, ScoresPG, AgentsPG, SkillsPG } from '@mastra/pg'
 import { MastraCompositeStore } from '@mastra/core/storage';
 import { Observability, DefaultExporter, CloudExporter, SensitiveDataFilter } from '@mastra/observability';
 import { emailWorkflow } from './workflows/email-workflow';
-import { emailResponderAgent } from './agents/email-agent';
 import { storage } from "./storage";
-import { emailTypeChecker, knowledgeBase } from "./tools";
-
+import { emailTypeCheckerTool, knowledgeBaseCheckerTool, retrieveContextTool } from "./tools";
+import { emailTypeCheckerAgent, emailResponderAgent, knowledgeBaseCheckerAgent } from "./agents";
 
 
 export const mastra = new Mastra({
   workflows: { emailWorkflow },
-  agents: { emailResponderAgent },
+  agents: { emailResponderAgent, knowledgeBaseCheckerAgent, emailTypeCheckerAgent },
   tools: {
-    emailTypeChecker,
-    knowledgeBase
+    emailTypeCheckerTool,
+    knowledgeBaseCheckerTool,
+    retrieveContextTool
   },
-  storage: new MastraCompositeStore({
-    id: 'composite-storage',
-    default: storage,
-    domains: {
-      agents: new AgentsPG(storage),
-      workflows: new WorkflowsPG(storage),
-      memory: new MemoryPG(storage),
-      scores: new ScoresPG(storage),
-      skills: new SkillsPG(storage),
-    }
-  }),
+  storage: storage,
   logger: new PinoLogger({
     name: 'Mastra',
     level: 'info',

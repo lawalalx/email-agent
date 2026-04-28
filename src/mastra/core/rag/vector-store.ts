@@ -1,19 +1,18 @@
 // vector-store.ts
-import { MongoDBVector } from "@mastra/mongodb";
-
 import "dotenv/config";
 
-export const vectorStore = new MongoDBVector({
-  id: "mongodb-vector",
-  uri: process.env.MONGO_URI!,
-  dbName: process.env.MONGO_DB_NAME!,
+import { PgVector } from '@mastra/pg';
+
+export const vectorStore = new PgVector({
+  id: process.env.VECTOR_STORE_ID!,
+  connectionString: process.env.DATABASE_URL!,
 });
 
-export const INDEX_NAME = "rag_documents";
+export const INDEX_NAME = process.env.VECTOR_INDEX_NAME!;
 
 export async function initVectorStore() {
   await vectorStore.createIndex({
     indexName: INDEX_NAME,
-    dimension: 1536, // match embedding model
+    dimension: parseInt(process.env.PGVECTOR_EMBEDDING_DIM || '1536'), // match embedding model
   });
 }

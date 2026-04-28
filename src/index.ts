@@ -1,22 +1,47 @@
+
 import "dotenv/config";
 
 import express, { type Request, type Response } from "express";
 import swaggerJsdoc from "swagger-jsdoc";
 import swaggerUi from "swagger-ui-express";
 import { fileURLToPath } from "url";
+import path from "path";
+import { z } from 'zod'
 
 import { mastra } from "./mastra";
-import { addEmailType, listEmailTypes } from "./mastra/db/emailTypes";
-import { getEmailAgentResponses } from "./mastra/db/emailResponses";
-import { emailWorkflow } from "./mastra/workflows/email-workflow";
+import uploadRoute from "../src/mastra/core/rag/routes/upload.route"
+import docsRoute from "../src/mastra/core/rag/routes/docs.route";
+import categoriesRoute from "../src/mastra/core/rag/routes/categories.route";
+import ragSearchRoute from "../src/mastra/core/rag/routes/rag-search.route";
+import knowledgeBaseCheckerRoute from "../src/mastra/core/rag/routes/knowledge-base-checker.route";
+import { createDocsTable } from "../src/mastra/core/rag/db";
 import { formatThreadHistory } from "./utils/fetch_records";
+import { getResponsesGroupedByThread } from "./mastra/db/emailResponses";
+import type { MastraDBMessage } from "@mastra/core/memory";
+import type { MastraMessagePart } from "@mastra/core/agent";
+import { emailResponderAgent } from "./mastra/agents";
+import { v4 as uuidv4 } from 'uuid';
+import { saveEmailAgentResponse } from "./mastra/db/emailResponses";
+import { StructuredOutputProcessor } from "@mastra/core/processors";
 
 const app = express();
+
+// Ensure docs table exists
+createDocsTable().catch(console.error);
 const PORT = process.env.PORT || 3000;
+
 
 
 // Middleware
 app.use(express.json());
+app.use(express.urlencoded({ extended: true }));
+
+// RAG API routes
+app.use("/api/upload", uploadRoute);
+app.use("/api/docs", docsRoute);
+app.use("/api/categories", categoriesRoute);
+app.use("/api/rag", ragSearchRoute);
+app.use("/api/knowledge-base", knowledgeBaseCheckerRoute);
 
 // Swagger setup
 const swaggerDefinition = {
@@ -35,9 +60,18 @@ const swaggerDefinition = {
 
 
 const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 const swaggerOptions = {
   swaggerDefinition,
-  apis: [__filename],
+  apis: [
+    __filename,
+    path.join(__dirname, 'mastra/core/rag/routes/upload.route.ts'),
+    path.join(__dirname, 'mastra/core/rag/routes/docs.route.ts'),
+    path.join(__dirname, 'mastra/core/rag/routes/categories.route.ts'),
+    path.join(__dirname, 'mastra/core/rag/routes/rag.route.ts'),
+    path.join(__dirname, 'mastra/core/rag/routes/knowledge-base-checker.route.ts'),
+    path.join(__dirname, 'mastra/core/rag/routes/rag-search.route.ts'),
+  ],
 };
 const swaggerSpec = swaggerJsdoc(swaggerOptions);
 app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
@@ -48,7 +82,7 @@ app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
  * /email/reply:
  *   post:
  *     summary: Generate a reply to an email
- *     tags: [Email]
+ *     tags: [Email Agent]
  *     requestBody:
  *       required: true
  *       content:
@@ -58,10 +92,10 @@ app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
  *             properties:
  *               subject:
  *                 type: string
- *                 example: "ATM not working"
+ *                 example: "Account Enquiry"
  *               body:
  *                 type: string
- *                 example: "I tried to withdraw cash but the ATM failed."
+ *                 example: "I want to make enquiry about my account"
  *               sender:
  *                 type: string
  *                 example: "customer@email.com"
@@ -73,159 +107,124 @@ app.use("/api-docs", swaggerUi.serve, swaggerUi.setup(swaggerSpec));
  *                 example: "thread-id-123"
  *     responses:
  *       200:
- *         description: The generated reply and metadata
+ *         description: Successfully generated the empathetic email response
  *         content:
  *           application/json:
  *             schema:
  *               type: object
  *               properties:
- *                 aiReply:
+ *                 success:
+ *                   type: boolean
+ *                   example: true
+ *                 emailResponse:
  *                   type: string
- *                   example: "Thank you for reaching out regarding the ATM issue. We apologize for the inconvenience you experienced while trying to withdraw cash. To assist you further, could you please provide the location of the ATM and any error messages you encountered? This information will help us resolve the issue more effectively. Best regards, Olanrewaju Lawal"
- *                 dateReceived:
+ *                   example: "Dear Customer, Thank you for reaching out to FirstBank. We understand you'd like more information regarding your account. Based on our current policies..."
+ *                 category:
  *                   type: string
- *                   format: date-time
- *                   example: "2026-04-17T12:34:56.789Z"
- *                 senderEmailBody:
+ *                   example: "enquiry"
+ *                 type:
  *                   type: string
- *                   example: "I tried to withdraw cash but the ATM failed."
- *                 emailThread:
+ *                   example: "account information"
+ *                 threadId:
  *                   type: string
  *                   example: "thread-id-123"
- *                 senderEmail:
+ *       500:
+ *         description: Internal Server Error or Structured Output failure
+ *         content:
+ *           application/json:
+ *             schema:
+ *               type: object
+ *               properties:
+ *                 error:
  *                   type: string
- *                   example: "customer@email.com"
- *                 recipientEmail:
+ *                   example: "Invalid response format from agent"
+ *                 details:
  *                   type: string
- *                   example: "support@firstbank.com"
- *                 subject:
- *                   type: string
- *                   example: "ATM not working"
- *                 emailCategory:
- *                   type: string
- *                   example: "atm"
- *                 stepsExecuted:
- *                   type: array
- *                   items:
- *                     type: string
- *                   example: ["classify-email", "retrieve-knowledge", "generate-reply"]
+ *                   example: "Structured output validation failed: expected object, received undefined"
  */
 app.post("/email/reply", async (req: Request, res: Response) => {
   try {
     const { subject, body, sender, recipient, threadId } = req.body;
+    console.log('[POST /email/reply] incoming', { subject, sender, recipient, threadId });
 
-    const workflow = mastra.getWorkflow('emailWorkflow');
-    const run = await workflow.createRun(
-      threadId
-    );
-    const result = await run.start({ 
-      inputData: { subject, body, sender, recipient, threadId } 
-    });
+    // Determine effective threadId: if client requests a new thread or doesn't provide one, generate it
+    const effectiveThreadId = (!threadId) ? `thread-${uuidv4()}` : threadId;
 
-    if (result.status === 'success' && result.result) {
-      const data = result.result as any; 
+    const agent = mastra.getAgentById('email-responder-agent');
 
-      return res.status(200).json({
-        aiReply: data.reply,
-        dateReceived: new Date().toISOString(),
-        senderEmailBody: data.body || body,
-        emailThread: data.threadId || threadId,
-        senderEmail: data.sender || sender,
-        recipientEmail: data.recipient || recipient,
-        subject: data.subject || subject || 'No Subject',
-        emailCategory: data.emailType || 'general',
-        stepsExecuted: result.stepExecutionPath || [],
-      });
+    // 2. Build context-aware prompt
+      const prompt = `
+        A customer sent the following email:
+        Subject: ${subject || 'No subject provided'}
+        Message: ${body || 'No body provided'}
+        Sender: ${sender}
+        Recipient: ${recipient}
+        threadId: ${effectiveThreadId}
+
+        Please classify the email and generate a response following your system instructions.
+      `;
+  
+      // 3. Generate response with thread and metadata scoping
+      const result = await agent.generate(
+        [
+          { role: 'user', content: prompt },
+        ],
+        {
+          memory: {
+            thread: {
+                    id: effectiveThreadId
+                  },
+            // Resource usually maps to the unique user or conversation ID
+                  resource: effectiveThreadId, 
+          },
+          structuredOutput: {
+            schema: z.object({
+              emailResponse: z.string(),
+              category: z.string(), // Change from z.array to z.string
+              type: z.string(),     // Change from z.array to z.string
+            }),
+          },
+          
+        },
+      );
+    
+    const passedData = result.object as any;
+
+    if (!passedData || !passedData.emailResponse) {
+      return res.status(500).json({ error: "Invalid response format" });
     }
 
-    // Handle non-success states cleanly
-    return res.status(500).json({ 
-      error: "Workflow did not complete successfully",
-      status: result.status 
-    });
+    // Persist lightweight record for quick history/inspection
+    try {
+      await saveEmailAgentResponse({
+        messageId: `msg-${uuidv4()}`,
+        threadId: effectiveThreadId,
+        emailType: passedData.category || 'general',
+        sender: sender || 'unknown',
+        timeReceived: new Date().toISOString(),
+        emailBody: body || '',
+      });
+      console.log(`[POST /email/reply] saved response for thread=${effectiveThreadId}`);
+    } catch (e) {
+      console.warn('Failed to save email response to store', e);
+    }
 
+    return res.status(200).json({
+      success: true,
+      emailResponse: passedData.emailResponse,
+      category: passedData.category,
+      type: passedData.type,
+      threadId: effectiveThreadId,
+    });
+      
   } catch (error: any) {
     console.error("Email Reply Error:", error.message);
-    return res.status(500).json({ 
+    return res.status(500).json({
       error: "Failed to process email response",
-      details: error.message 
+      details: error.message
     });
   }
 });
-
-
-
-
-/**
- * @swagger
- * /api/email-type:
- *   post:
- *     summary: Create a new email type and script
- *     tags: [Email Types]
- *     requestBody:
- *       required: true
- *       content:
- *         application/json:
- *           schema:
- *             type: object
- *             properties:
- *               type:
- *                 type: string
- *                 example: "custom_type"
- *               script:
- *                 type: string
- *                 example: "Custom script for this type."
- *     responses:
- *       201:
- *         description: Email type created
- *         content:
- *           application/json:
- *             schema:
- *               type: object
- *               properties:
- *                 message:
- *                   type: string
- *                 type:
- *                   type: string
- *                 script:
- *                   type: string
- */
-app.post("/api/email-type", (req: Request, res: Response) => {
-  const { type, script } = req.body;
-  if (!type || !script) {
-    return res.status(400).json({ error: "type and script are required" });
-  }
-  addEmailType(type, script);
-  res.status(201).json({ message: "Email type created", type, script });
-});
-
-
-
-/**
- * @swagger
- * /api/email-types:
- *   get:
- *     summary: List all email types and scripts
- *     tags: [Email Types]
- *     responses:
- *       200:
- *         description: List of email types
- *         content:
- *           application/json:
- *             schema:
- *               type: array
- *               items:
- *                 type: object
- *                 properties:
- *                   type:
- *                     type: string
- *                   script:
- *                     type: string
- */
-app.get("/api/email-types", (_req: Request, res: Response) => {
-  res.json(listEmailTypes());
-});
-
 
 
 
@@ -236,7 +235,7 @@ app.get("/api/email-types", (_req: Request, res: Response) => {
  * /api/email/history/{threadId}:
  *   get:
  *     summary: Retrieve conversation history using Agent Memory
- *     tags: [Email]
+ *     tags: [Email Agent]
  *     parameters:
  *       - in: path
  *         name: threadId
@@ -297,6 +296,9 @@ app.get("/api/email-types", (_req: Request, res: Response) => {
 app.get("/api/email/history/:threadId", async (req: Request, res: Response) => {
   try {
     const { threadId } = req.params;
+    const limit = Number(req.query.limit || 100);
+    const includeSystem = req.query.includeSystem === 'true' || req.query.includeSystem === true;
+    console.log('[GET /api/email/history/:threadId] incoming', { threadId, limit, includeSystem });
     const agent = mastra.getAgentById('email-responder-agent');
     const memory = await agent.getMemory();
 
@@ -305,14 +307,75 @@ app.get("/api/email/history/:threadId", async (req: Request, res: Response) => {
       return res.status(500).json({ error: "Agent memory is not available." });
     }
 
-    const { messages } = await memory.recall({ threadId: threadId!, perPage: 100 });
+    const { messages } = await memory.recall({ threadId: threadId!, perPage: false });
 
     if (!messages || messages.length === 0) {
       return res.status(404).json({ error: "Thread not found" });
     }
 
-    const formatted = formatThreadHistory(messages, threadId as string);
-    return res.status(200).json(formatted);
+    // Filter messages according to includeSystem flag
+    const meaningful = (messages || []).filter((m: any) => {
+      if (includeSystem) return true;
+      // keep only user and assistant messages when includeSystem=false
+      if (m.role === 'user' || m.role === 'assistant') return true;
+      return false;
+    });
+
+    // Build a cleaned history list (most recent first)
+    const cleaned = meaningful
+      .slice(-limit)
+      .map((m: any) => {
+        // extract readable text
+        const getText = (msg: any) => {
+          if (!msg) return '';
+          if (typeof msg.content === 'string') return msg.content;
+          if (msg.content?.content) return msg.content.content;
+          if (Array.isArray(msg.content?.parts)) {
+            return msg.content.parts
+              .filter((p: any) => p.type === 'text')
+              .map((p: any) => p.text)
+              .join('\n');
+          }
+          return '';
+        };
+
+        let text = getText(m);
+
+        // if assistant message and structured output exists, prefer that human text
+        const assistantStructuredFromMeta = m.content?.metadata?.structuredOutput || undefined;
+        if (m.role === 'assistant' && assistantStructuredFromMeta && assistantStructuredFromMeta.emailResponse) {
+          text = assistantStructuredFromMeta.emailResponse;
+        }
+
+        // also prefer parsed structured output that we attached earlier
+        if (m.role === 'assistant' && m.assistantStructured && m.assistantStructured.emailResponse) {
+          text = m.assistantStructured.emailResponse;
+        }
+
+        // For assistant messages, try to pull structured output
+        let assistantStructured: any = undefined;
+        if (m.role === 'assistant') {
+          assistantStructured = m.content?.metadata?.structuredOutput || undefined;
+        }
+
+        return {
+          id: m.id,
+          role: m.role,
+          text: text,
+          createdAt: m.createdAt,
+          assistantStructured: assistantStructured,
+        };
+      })
+      .reverse();
+
+    console.log(`[GET /api/email/history/:threadId] returning ${cleaned.length} messages for thread=${threadId}`);
+
+    return res.status(200).json({
+      threadId,
+      count: cleaned.length,
+      hasMore: false,
+      history: cleaned,
+    });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
   }
@@ -326,7 +389,7 @@ app.get("/api/email/history/:threadId", async (req: Request, res: Response) => {
  *   get:
  *     summary: Get global email history grouped by threads
  *     description: Retrieves the most recent email threads, parses the agent's tool executions and reasoning, and returns a structured history.
- *     tags: [Email]
+ *     tags: [Email Agent]
  *     responses:
  *       200:
  *         description: A list of formatted thread histories
@@ -387,40 +450,107 @@ app.get("/api/email/history/:threadId", async (req: Request, res: Response) => {
  *                   type: string
  *                   example: "Failed to fetch global history"
  */
-app.get("/api/email/history", async (req: Request, res: Response) => {
+app.get("/api/email/history", async (_req: Request, res: Response) => {
   try {
-    const agent = mastra.getAgentById('email-responder-agent');
+    const agent = mastra.getAgentById("email-responder-agent");
     const memory = await agent.getMemory();
 
     if (!memory) {
       return res.status(500).json({ error: "Agent memory is not available." });
     }
 
-    // 1. Get all unique threads from storage
+    // Fetch all threads globally
     const { threads } = await memory.listThreads({
-      perPage: 20, // Adjust as needed
-      orderBy: { field: 'createdAt', direction: 'DESC' }
+      perPage: false,
+      orderBy: { field: "createdAt", direction: "DESC" },
     });
 
-    // 2. Map through threads and get the full history for each
+    console.log(`Found ${threads.length} threads in memory.`);
+
+    if (!threads || threads.length === 0) {
+      return res.status(200).json({ totalThreads: 0, data: [] });
+    }
+
+    // Filter out any threads that don't have a valid id
+    const validThreads = threads.filter((t: any) => t && t.id);
+    console.log(`Using ${validThreads.length} valid threads (filtered).`);
+
+    // Process threads and retrieve message histories for each thread
     const globalHistory = await Promise.all(
-      threads.map(async (t: any) => {
-        const { messages } = await memory.recall({ threadId: t.id, perPage: false });
-        return formatThreadHistory(messages, t.id);
+      validThreads.map(async (thread: any) => {
+        const { messages } = await memory.recall({
+          threadId: thread.id,
+          perPage: false,
+        });
+
+        // Log messages for debugging
+        console.log(`Thread ${thread.id} has messages:`, JSON.stringify(messages, null, 2));
+
+        // Build cleaned messages array (user + assistant only)
+        const meaningful = (messages || []).filter((m: any) => m.role === 'user' || m.role === 'assistant');
+        const cleanedMessages = meaningful.map((m: any) => {
+          const getText = (msg: any) => {
+            if (!msg) return '';
+            if (typeof msg.content === 'string') return msg.content;
+            if (msg.content?.content) return msg.content.content;
+            if (Array.isArray(msg.content?.parts)) {
+              return msg.content.parts
+                .filter((p: any) => p.type === 'text')
+                .map((p: any) => p.text)
+                .join('\n');
+            }
+            return '';
+          };
+
+          let txt = getText(m);
+          const assistantStructured = m.content?.metadata?.structuredOutput || m.assistantStructured || undefined;
+          if (m.role === 'assistant' && assistantStructured && assistantStructured.emailResponse) txt = assistantStructured.emailResponse;
+
+          return {
+            id: m.id,
+            role: m.role,
+            text: txt,
+            createdAt: m.createdAt,
+            assistantStructured: assistantStructured,
+          };
+        });
+
+        const summary = formatThreadHistory(messages, thread.id);
+
+        return {
+          ...summary,
+          messages: cleanedMessages.reverse(),
+        };
       })
     );
 
     return res.status(200).json({
-      totalThreads: threads.length,
-      data: globalHistory
+      totalThreads: globalHistory.length,
+      data: globalHistory,
     });
   } catch (error: any) {
     console.error("Global History Error:", error.message);
-    res.status(500).json({ error: "Failed to fetch global history" });
+    return res.status(500).json({ error: "Failed to fetch global history" });
   }
 });
 
 
+/**
+ * DB-backed global history grouped by threadId (canonical counts/messages)
+ */
+app.get('/api/email/history/db', async (_req: Request, res: Response) => {
+  try {
+    const grouped = await getResponsesGroupedByThread();
+    return res.status(200).json({ totalThreads: grouped.length, data: grouped });
+  } catch (err: any) {
+    console.error('DB-backed history error:', err?.message || err);
+    return res.status(500).json({ error: 'Failed to fetch DB-backed history' });
+  }
+});
+
+
+
+app.use("/api/upload", uploadRoute);
 
 /**
  * @swagger

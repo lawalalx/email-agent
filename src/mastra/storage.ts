@@ -1,42 +1,22 @@
 import "dotenv/config";
 
-import { PostgresStore } from '@mastra/pg'
-import { Memory } from '@mastra/memory'
+import { PostgresStore } from '@mastra/pg';
 
 
-console.log("Initializing PostgresStore with DATABASE_URL =", process.env.DATABASE_URL);
+let pgStoreInstance: PostgresStore | undefined;
 
-// Extend the global type to include our instances
-declare global {
-  var pgStore: PostgresStore | undefined
-  var memory: Memory | undefined
-}
-
-// Get or create the PostgresStore instance
 function getPgStore(): PostgresStore {
-  if (!global.pgStore) {
-    if (!process.env.DATABASE_URL) {
-      throw new Error('DATABASE_URL is not defined in environment variables')
+  if (!pgStoreInstance) {
+    const connectionString = process.env.DATABASE_URL;
+    if (!connectionString) {
+      throw new Error('DATABASE_URL is not defined in environment variables');
     }
-    global.pgStore = new PostgresStore({
-      id: 'pg-storage',
-      connectionString: process.env.DATABASE_URL,
-      ssl: process.env.DATABASE_SSL === 'true' ? { rejectUnauthorized: false } : false,
-    })
+    pgStoreInstance = new PostgresStore({
+      id: process.env.PG_STORE_NAME!,
+      connectionString,
+    });
   }
-  return global.pgStore
+  return pgStoreInstance;
 }
 
-// Get or create the Memory instance
-function getMemory(): Memory {
-  if (!global.memory) {
-    global.memory = new Memory({
-      storage: getPgStore(),
-    })
-  }
-  return global.memory
-}
-
-export const storage = getPgStore()
-
-export const memory = getMemory()
+export const storage = getPgStore();

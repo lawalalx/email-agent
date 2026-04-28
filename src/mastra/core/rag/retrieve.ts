@@ -8,26 +8,26 @@ import {
   MastraAgentRelevanceScorer,
 } from "@mastra/rag";
 
-export async function retrieveContext(query: string) {
-  // 1. Embed query
+export async function retrieveContext(
+  query: string, 
+  filters: { category?: string; type?: string } = {}
+) {
   const { embedding } = await embed({
     model: getEmbeddingModel(),
     value: query,
   });
 
-  // 2. Initial vector search
   const initialResults = await vectorStore.query({
     indexName: INDEX_NAME,
     queryVector: embedding,
     topK: 10,
+    filter: {
+      ...(filters.category ? { category: filters.category } : {}),
+      ...(filters.type ? { type: filters.type } : {}),
+    },
   });
 
-
-  const relevanceProvider = new MastraAgentRelevanceScorer(
-    "relevance-scorer",
-    getChatModel() as any
-  );
-
+  const relevanceProvider = new MastraAgentRelevanceScorer("relevance-scorer", getChatModel() as any);
   const reranked = await rerankWithScorer({
     results: initialResults,
     query,
@@ -44,3 +44,4 @@ export async function retrieveContext(query: string) {
 
   return reranked;
 }
+
